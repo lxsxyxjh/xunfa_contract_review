@@ -429,7 +429,7 @@ def analyze_numbering_and_references(node_entries):
             })
         else:
             seen_cn[n_val] = node_id
-        if prev_cn is not None and n_val != prev_cn + 1 and n_val != 1:
+        if prev_cn is not None and n_val != prev_cn + 1 and n_val != 1 and n_val != prev_cn:
             numbering_issues.append({
                 "node_id": node_id,
                 "category": "条款跳号",
@@ -453,7 +453,7 @@ def analyze_numbering_and_references(node_entries):
                 })
             else:
                 seen_sub[sub_val] = node_id
-            if prev_sub is not None and sub_val != prev_sub + 1 and sub_val != 1:
+            if prev_sub is not None and sub_val != prev_sub + 1 and sub_val != 1 and sub_val != prev_sub:
                 numbering_issues.append({
                     "node_id": node_id,
                     "category": "条款跳号",
