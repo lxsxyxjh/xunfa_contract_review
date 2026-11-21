@@ -1365,7 +1365,7 @@ def safe_remove_paragraph(p_elem):
 
 
 def simulate_revisions_in_element(root_elem, mode="accept", target_rev_ids=None):
-    """统一模拟接受或拒绝修订（供clean与verify复用）。target_rev_ids为None时处理全部，否则仅处理指定ID集合。"""
+    """统一模拟接受或拒绝修订（供apply --accept-existing与verify复用）。target_rev_ids为None时处理全部，否则仅处理指定ID集合。"""
     def matches(elem):
         if target_rev_ids is None:
             return True
@@ -1476,38 +1476,6 @@ def strip_comments_in_element(doc_root, target_comment_ids=None):
             run_parent = run.getparent()
             if run_parent is not None:
                 run_parent.remove(run)
-
-
-def strip_all_comments_in_docx(docx_path):
-    temp_path = f"{docx_path}.tmp"
-    try:
-        with zipfile.ZipFile(docx_path, "r") as src:
-            with zipfile.ZipFile(temp_path, "w", zipfile.ZIP_DEFLATED) as dst:
-                for info in src.infolist():
-                    if info.filename == "word/comments.xml":
-                        continue
-                    data = src.read(info.filename)
-                    if info.filename == "word/document.xml":
-                        root = etree.fromstring(data)
-                        strip_comments_in_element(root, target_comment_ids=None)
-                        data = etree.tostring(root, xml_declaration=True, encoding="UTF-8", standalone=True)
-                    elif info.filename == "word/_rels/document.xml.rels":
-                        root = etree.fromstring(data)
-                        for rel in list(root):
-                            if rel.get("Type") == COMMENTS_REL_TYPE:
-                                root.remove(rel)
-                        data = etree.tostring(root, xml_declaration=True, encoding="UTF-8", standalone=True)
-                    elif info.filename == "[Content_Types].xml":
-                        root = etree.fromstring(data)
-                        for ov in list(root):
-                            if ov.get("PartName") == "/word/comments.xml":
-                                root.remove(ov)
-                        data = etree.tostring(root, xml_declaration=True, encoding="UTF-8", standalone=True)
-                    dst.writestr(info, data)
-        os.replace(temp_path, docx_path)
-    finally:
-        if os.path.exists(temp_path):
-            os.remove(temp_path)
 
 
 def extract_command(args):
@@ -1711,14 +1679,8 @@ def apply_command(args):
                     "reason": "该段落已安排delete_paragraph整段删除，不可同时执行段内编辑",
                 })
 
-    def format_comment_with_review_id(rev, raw_comment):
-        raw_comment = str(raw_comment or "").strip()
-        if not raw_comment:
-            return ""
-        review_id = str(rev.get("review_id") or "").strip()
-        if review_id and not raw_comment.startswith(f"[{review_id}]") and not raw_comment.startswith(f"【{review_id}】"):
-            return f"【{review_id}】{raw_comment}"
-        return raw_comment
+    def format_comment_text(raw_comment):
+        return str(raw_comment or "").strip()
 
     # 1. 段内修改与批注
     for node_id, items in inline_groups.items():
@@ -1731,7 +1693,7 @@ def apply_command(args):
             op_type = rev["type"]
             search_text = str(rev.get("search_text") or "")
             new_text = str(rev.get("new_text") or "")
-            comment_text = format_comment_with_review_id(rev, rev.get("comment") or rev.get("reason") or "")
+            comment_text = format_comment_text(rev.get("comment") or rev.get("reason") or "")
             occurrence = rev.get("occurrence")
             start_arg = rev.get("start")
             end_arg = rev.get("end")
@@ -1855,7 +1817,7 @@ def apply_command(args):
                 "current_text": meta["text"],
             })
             continue
-        comment_text = format_comment_with_review_id(rev, rev.get("comment") or rev.get("reason") or "")
+        comment_text = format_comment_text(rev.get("comment") or rev.get("reason") or "")
         ok, err, r_ids, c_ids = apply_delete_paragraph(
             para._p, comment_text, author, comment_records, id_counter, now
         )
@@ -1888,7 +1850,7 @@ def apply_command(args):
         node_id = rev["node_id"]
         meta = initial_meta_map[node_id]
         new_text = str(rev.get("new_text") or "")
-        comment_text = format_comment_with_review_id(rev, rev.get("comment") or rev.get("reason") or "")
+        comment_text = format_comment_text(rev.get("comment") or rev.get("reason") or "")
         anchor_text = str(rev.get("search_text") or "")
         if not new_text.strip():
             failed_items.append({"index": idx, "node_id": node_id, "reason": f"{op_type}必须提供new_text"})
@@ -2139,23 +2101,6 @@ def verify_command(args):
     return result
 
 
-def clean_command(args):
-    source_path = Path(args.input).resolve()
-    if not source_path.is_file() or source_path.suffix.lower() != ".docx":
-        raise RedlineError("input_failed", f"输入文件无效: {source_path}")
-    output_path = resolve_output_path(args.output, [source_path], allow_overwrite=args.overwrite)
-    if output_path.suffix.lower() != ".docx":
-        raise RedlineError("input_failed", "输出文件必须使用 .docx 后缀")
-
-    doc = Document(str(source_path))
-    simulate_revisions_in_element(doc.element.body, mode="accept", target_rev_ids=None)
-    set_track_revisions_mode(doc, enabled=False)
-    doc.save(str(output_path))
-    if not args.keep_comments:
-        strip_all_comments_in_docx(str(output_path))
-    return {"status": "ok", "output": str(output_path), "commentsRemoved": not args.keep_comments}
-
-
 def whoami_command(args):
     return {
         "status": "ok",
@@ -2191,13 +2136,6 @@ def build_parser():
     p_verify.add_argument("--report", required=True, help="apply 生成的对账报告 JSON 路径")
     p_verify.add_argument("--accepted-out", help="可选：导出只接受本轮修订后的全文快照供AI复查逻辑冲突")
     p_verify.set_defaults(handler=verify_command)
-
-    p_clean = subparsers.add_parser("clean", help="接受全部修订并清除批注，生成清洁定稿版 .docx")
-    p_clean.add_argument("--input", required=True, help="修订版 .docx 路径")
-    p_clean.add_argument("--output", required=True, help="清洁版 .docx 输出路径")
-    p_clean.add_argument("--keep-comments", action="store_true", help="保留批注仅接受正文修订")
-    p_clean.add_argument("--overwrite", action="store_true", help="允许覆盖已存在的输出文件")
-    p_clean.set_defaults(handler=clean_command)
 
     p_whoami = subparsers.add_parser("whoami", help="查看当前自动解析到的默认修订作者名")
     p_whoami.add_argument("--author", help="可选：显式传入作者名")
