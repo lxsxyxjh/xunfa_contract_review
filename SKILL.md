@@ -30,8 +30,9 @@ description: 合同与协议审查、修改与把关必须使用。凡用户要�
 4. **默认修订与批注作者名（动态解析、零硬编码）**：
    - 优先级：① 本轮用户指定作者名 → ② 当前AI在对话/记忆/用户配置中已确认的当前用户真实姓名（通过 `--author` 传入） → ③ 脚本自动检测（`CONTRACT_REVIEW_AUTHOR` → Git全局 `user.name` → 系统显示名，自动过滤 `antigravity`/`admin`/`root` 等非人名） → ④ 兜底 **`修改提示`**。
    - 严禁猜测编造人名，严禁填入“AI”“助手”“审查结果”等机器名。
-5. **支持多轮续改**：
-   - 接收用户补充的立场与修改要求后，基于上一版修订稿（或按用户要求基于原合同）重新 `extract` → `apply` → `verify`，按递增版本号命名输出（如 `原文件名（审查修订版1）.docx`、`（审查修订版2）.docx`），绝不覆盖原文件。
+5. **支持多轮续改与人话命名**：
+   - 输出文件名必须自然通俗、像律师发给客户的文件：首版为 **`原文件名（修订版）.docx`**（禁止出现“审查修订版”“AI修订”“_rev”等机器味后缀）。
+   - 接收用户补充的立场与修改要求后，基于上一版修订稿（或按用户要求基于原合同）重新 `extract` → `apply` → `verify`，按递增版本号命名输出（如 **`原文件名（修订版1）.docx`**、**`原文件名（修订版2）.docx`**，自动去掉旧后缀避免出现“（修订版）（修订版1）”），绝不覆盖原文件。
 
 ---
 
@@ -88,13 +89,13 @@ description: 合同与协议审查、修改与把关必须使用。凡用户要�
 - 段内重复文字消歧：扩大 `search_text` 上下文，或传 `occurrence`（1-based），或传显式 `start`/`end` 字符范围。
 - 新增或删除整条条款引起条号变动时，同步更新后续手打条号及正文、附件交叉引用，称谓与编号风格与原合同保持一致。
 
-执行写入并输出内部对账报告（`--report`）：
+执行写入并输出内部对账报告（`--report`；省略 `--output` 时默认在原文件同目录生成 `原文件名（修订版）.docx`，续改自动递增 `（修订版1）`、`（修订版2）`）：
 ```bash
 python scripts/contract_redline.py apply \
   --source "<原合同.docx>" \
   --context "<临时目录>/review-context.json" \
   --plan "<临时目录>/revision-plan.json" \
-  --output "<输出路径>/<原文件名>（审查修订版）.docx" \
+  --output "<输出目录>/<原文件名>（修订版）.docx" \
   --report "<临时目录>/apply-report.json" \
   --author "<已确认的当前用户姓名，未确认时省略由脚本自动解析>"
 ```
@@ -105,7 +106,7 @@ python scripts/contract_redline.py apply \
 ```bash
 python scripts/contract_redline.py verify \
   --source "<原合同.docx>" \
-  --revised "<输出路径>/<原文件名>（审查修订版）.docx" \
+  --revised "<输出目录>/<原文件名>（修订版）.docx" \
   --report "<临时目录>/apply-report.json" \
   --accepted-out "<临时目录>/accepted-snapshot.txt"
 ```

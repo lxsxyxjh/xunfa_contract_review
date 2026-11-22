@@ -41,18 +41,18 @@ Python 3.9+，安装 `pip install python-docx lxml`。
 # 1. 解析原合同（正文+表格、规则预检、既有批注与覆盖盲区）
 python scripts/contract_redline.py extract --input "原合同.docx" --output "review-context.json"
 
-# 2. 原地写入原生修订痕迹与批注，并输出内部对账报告
+# 2. 原地写入原生修订痕迹与批注，并输出内部对账报告（省略 --output 时默认生成 原合同（修订版）.docx）
 python scripts/contract_redline.py apply \
   --source "原合同.docx" \
   --context "review-context.json" \
   --plan "revision-plan.json" \
-  --output "原合同（审查修订版）.docx" \
+  --output "原合同（修订版）.docx" \
   --report "apply-report.json"
 
 # 3. 重新打开成品逐项对账，并模拟只接受/只拒绝本轮修订
 python scripts/contract_redline.py verify \
   --source "原合同.docx" \
-  --revised "原合同（审查修订版）.docx" \
+  --revised "原合同（修订版）.docx" \
   --report "apply-report.json" \
   --accepted-out "accepted-snapshot.txt"
 

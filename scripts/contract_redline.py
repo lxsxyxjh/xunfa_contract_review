@@ -219,9 +219,23 @@ def resolve_output_path(value, protected_paths, allow_overwrite=False):
         if output_key == os.path.normcase(str(Path(protected).resolve())):
             raise RedlineError("input_failed", "输出路径不能覆盖原合同或输入文件")
     if output_path.exists() and not allow_overwrite:
-        raise RedlineError("input_failed", f"输出文件已存在，请使用新的递增文件名（如追加（1））: {output_path}")
+        raise RedlineError("input_failed", f"输出文件已存在，请使用新的递增文件名（如追加（修订版1））: {output_path}")
     output_path.parent.mkdir(parents=True, exist_ok=True)
     return output_path
+
+
+def build_default_revised_output(source_path):
+    """生成自然人话默认输出路径：原文件名（修订版）.docx，已存在或续改时顺次为（修订版1）、（修订版2）..."""
+    clean_stem = re.sub(r"[（(](?:审查)?修订版\d*[）)]$", "", source_path.stem).strip() or source_path.stem
+    candidate = source_path.parent / f"{clean_stem}（修订版）.docx"
+    if not candidate.exists():
+        return candidate
+    idx = 1
+    while True:
+        candidate = source_path.parent / f"{clean_stem}（修订版{idx}）.docx"
+        if not candidate.exists():
+            return candidate
+        idx += 1
 
 
 def parse_chinese_int(text):
@@ -1588,7 +1602,8 @@ def apply_command(args):
         raise RedlineError("input_failed", "缺少 docSha256 文档指纹，请在 plan 中写入或通过 --context 传入 extract 结果")
 
     protected = [source_path, plan_path] + ([args.context] if args.context else [])
-    output_path = resolve_output_path(args.output, protected, allow_overwrite=args.overwrite)
+    raw_output = args.output if args.output else build_default_revised_output(source_path)
+    output_path = resolve_output_path(raw_output, protected, allow_overwrite=args.overwrite)
     if output_path.suffix.lower() != ".docx":
         raise RedlineError("input_failed", "输出文件必须使用 .docx 后缀")
 
@@ -2123,7 +2138,7 @@ def build_parser():
     p_apply.add_argument("--source", required=True, help="原合同 .docx 路径")
     p_apply.add_argument("--context", help="extract 生成的上下文 JSON 路径（用于文档指纹校验）")
     p_apply.add_argument("--plan", required=True, help="修订计划 JSON 路径")
-    p_apply.add_argument("--output", required=True, help="修订版 .docx 输出路径")
+    p_apply.add_argument("--output", help="可选：修订版 .docx 输出路径（默认同目录生成 原文件名（修订版）.docx）")
     p_apply.add_argument("--report", help="可选：输出内部逐项对账报告 JSON 路径（供 verify 复核）")
     p_apply.add_argument("--author", help="可选：显式指定修订与批注作者名")
     p_apply.add_argument("--accept-existing", action="store_true", help="写入前先接受原文档已有修订痕迹")
