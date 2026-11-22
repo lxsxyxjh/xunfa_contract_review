@@ -1,19 +1,19 @@
-# xunfa 合同与协议审查修订技能（xunfa-contract-review）
+# 合同与协议审查修订技能（xunfa-contract-review）
 
 [![Python](https://img.shields.io/badge/Python-3.9%2B-blue.svg)](https://www.python.org/)
-[![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 [![Agent Skill](https://img.shields.io/badge/Agent-Skill-orange.svg)](SKILL.md)
 
-面向法律实务的合同与协议审查 Agent Skill，支持各类民商事合同及和解/调解/还款协议。采用“结构化解析 → 律师视角审改 → 原生Word修订与批注写入 → 独立回读核对”流程，保留原排版直出修订版 `.docx`。
+面向中国法律实务的合同与协议审查 Agent Skill，支持各类民商事合同及和解/调解/还款协议。核心工作方式是“**解析原件 → 律师视角克制审改 → 原地写入 Word 原生修订与批注 → 独立回读核对成品**”，保留原合同排版，直接输出可发给客户的 `.docx` 修订版。
 
 ---
 
 ## 核心特性
 
-1. **原生Word修订与格式保真**：直接操作原 `.docx` 副本的 OOXML（`<w:ins>`/`<w:del>`、`word/comments.xml`、`word/settings.xml` 修订模式开关），覆盖正文与表格（合并单元格去重），逐Run保留原字体/字号/加粗/下划线，支持整段增删不留空行/空编号，批注精准锚定并保留既有审阅记录。
-2. **独立成品对账（`verify`）**：写入后重新从磁盘打开成品 `.docx`，校验批注与修订配对完整性、模拟只拒绝本轮修订验证100%还原原件、模拟只接受本轮修订检查最终文本与条款编号/交叉引用。
-3. **防发散 + 存疑不动 + 规则兼容**：只改明确错误或确有实质风险的地方，正常条款一字不动，存疑或商业决策项仅挂批注；支持用户立场/要求与自定义规则（`references/custom-rules.md`）优先兼容，支持多轮续改。
-4. **动态作者名（开箱即用）**：自动使用当前用户姓名（`--author` → `CONTRACT_REVIEW_AUTHOR` → Git全局 `user.name` → 系统显示名），查不到时兜底 **`修改提示`**，零硬编码。
+- **原生 Word 修订模式**：直接操作原 `.docx` 副本的 OOXML（`<w:ins>`/`<w:del>`、`word/comments.xml`、`word/settings.xml`），自动开启 Word/WPS 修订模式，逐段保留原字体、字号、加粗、颜色等样式，支持正文与表格（含合并单元格去重），并完整保留原件既有批注与修订作者记录。
+- **防发散 + 存疑不动**：只修改明确错误或确有实质风险的条款，正常无害条款保持原样；涉及金额、账期、违约金比例、让步幅度等商业决策或存疑内容不动原文，仅在对应词句旁挂自然口吻批注提醒确认。
+- **多轮续改与自然命名**：首版默认输出 `原文件名（修订版）.docx`，后续按用户新立场或新要求继续修改时自动顺次输出 `原文件名（修订版1）.docx`、`（修订版2）.docx`，绝不覆盖原件。
+- **独立回读对账（`verify`）**：写入后重新从磁盘读取成品，校验批注与修订配对完整性、模拟只拒绝本轮修订验证 100% 还原原件、检查条款跳号与交叉引用断链。
+- **动态作者名（严禁 AI 名称）**：自动拦截一切 AI/模型名称，依次从显式参数、环境变量、本机 WPS/Office 用户配置、系统显示名、Git 全局用户名、系统登录名获取真实姓名，查不到时自动兜底 **`修改提示`**。
 
 ---
 
@@ -21,28 +21,54 @@
 
 ```text
 xunfa-contract-review/
-├── SKILL.md                             # 技能主入口、触发条件、防发散铁律与审查流程
-├── README.md                            # 使用说明
-├── LICENSE                              # MIT许可证
-├── references/
-│   ├── civil-contracts.md               # 民商事合同通用与高频细分审查清单
-│   └── settlement-agreements.md         # 和解/调解/执行和解四阶段专项审查清单
-└── scripts/
-    └── contract_redline.py              # 本地Word解析、预检、原生修订与独立verify引擎
+├── SKILL.md              # 技能主文件（触发条件、审改心法、实务要点与工具用法）
+├── contract_redline.py   # 本地 Word 解析、预检、原生修订与独立 verify 引擎
+├── README.md             # 项目说明文档
+└── .gitignore
 ```
 
 ---
 
-## 环境要求与命令行参考
+## 安装与准备
 
-Python 3.9+，安装 `pip install python-docx lxml`。
+1. **安装 Python 依赖**（需 Python 3.9+）：
+   ```bash
+   pip install python-docx lxml
+   ```
+2. **安装到 Agent 技能目录**：
+   将本目录中的 `SKILL.md` 与 `contract_redline.py` 复制到你的 Agent 技能目录（例如 `xunfa-contract-review/`）即可生效。
+3. **可选联动**：如当前 Agent 已配置元典开放平台 MCP（`yuandian-open-platform`），审查时可自动联动核查相对方工商风险与现行法条原文；未配置也不影响本地审查与出稿。
+
+---
+
+## 日常使用方式
+
+在对话中直接发送合同路径或文件，并用日常口语提问即可，例如：
+- `帮我审查 D:\...\XX买卖合同.docx，我方是卖方。`
+- `看看这份和解协议有没有坑，我方是债权人，重点保分期违约恢复原诉请。`
+- `第3条违约金改成日万分之五，第5条保留原话，继续出一版。`
+
+### 适用范围说明
+- **直接原地保真修订**：标准 `.docx` 文件（正文、表格、超链接、既有批注与修订）；
+- **覆盖边界自动提醒**：非空页眉/页脚、脚注/尾注、文本框、图片内文字与 `REF` 域暂不自动改写，脚本会在解析时自动扫描并在回复中明确提示；`.doc` 或扫描 PDF 需先转为 `.docx` 后再做原地修订。
+
+---
+
+## 自定义配置
+
+- **自定义审查规则**：在同级目录新建 `custom-rules.md` 写入个人或团队审查偏好（如常用管辖法院、违约金标准、特定行业条款），审查时自动优先适用。
+- **固定作者名**：设置环境变量 `CONTRACT_REVIEW_AUTHOR=你的姓名`，或在对话中直接告知 AI。
+
+---
+
+## 命令行参考
 
 ```bash
 # 1. 解析原合同（正文+表格、规则预检、既有批注与覆盖盲区）
-python scripts/contract_redline.py extract --input "原合同.docx" --output "review-context.json"
+python contract_redline.py extract --input "原合同.docx" --output "review-context.json"
 
-# 2. 原地写入原生修订痕迹与批注，并输出内部对账报告（省略 --output 时默认生成 原合同（修订版）.docx）
-python scripts/contract_redline.py apply \
+# 2. 原地写入原生修订痕迹与批注（省略 --output 时默认生成 原合同（修订版）.docx）
+python contract_redline.py apply \
   --source "原合同.docx" \
   --context "review-context.json" \
   --plan "revision-plan.json" \
@@ -50,17 +76,12 @@ python scripts/contract_redline.py apply \
   --report "apply-report.json"
 
 # 3. 重新打开成品逐项对账，并模拟只接受/只拒绝本轮修订
-python scripts/contract_redline.py verify \
+python contract_redline.py verify \
   --source "原合同.docx" \
   --revised "原合同（修订版）.docx" \
   --report "apply-report.json" \
   --accepted-out "accepted-snapshot.txt"
 
 # 4. 查看当前自动解析到的默认修订作者名
-python scripts/contract_redline.py whoami
+python contract_redline.py whoami
 ```
-
-## 自定义配置
-
-- **自定义规则**：新建 `references/custom-rules.md` 写入个人或团队审查偏好，审查时自动优先适用并与默认规则兼容。
-- **固定作者名**：设置环境变量 `CONTRACT_REVIEW_AUTHOR=你的姓名`，或在对话中直接告知AI。

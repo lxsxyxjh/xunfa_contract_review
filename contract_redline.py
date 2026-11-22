@@ -5,6 +5,7 @@ import argparse
 import copy
 import ctypes
 import datetime
+import getpass
 import hashlib
 import itertools
 import json
@@ -53,12 +54,32 @@ GENERIC_AUTHOR_NAMES = {
     "ai",
     "assistant",
     "codex",
+    "hermes",
+    "gemini",
     "claude",
     "cursor",
+    "gpt",
+    "chatgpt",
+    "openai",
+    "anthropic",
+    "deepseek",
+    "qwen",
+    "kimi",
+    "doubao",
+    "copilot",
+    "trae",
+    "windsurf",
+    "llm",
+    "agent",
     "owner",
     "pc",
     "desktop",
+    "审查结果",
+    "律师助手",
+    "ai助手",
+    "智能体",
 }
+AI_AUTHOR_SUBSTRINGS = ("gemini", "codex", "hermes", "claude", "antigravity", "chatgpt", "openai", "deepseek", "copilot", "ai助手", "智能体")
 
 INPUT_FAILED_EXIT = 5
 
@@ -142,9 +163,34 @@ def is_usable_author(value):
     lowered = cleaned.lower()
     if lowered in GENERIC_AUTHOR_NAMES:
         return False
-    if lowered.startswith("desktop-") or lowered.startswith("win-"):
+    if any(token in lowered for token in AI_AUTHOR_SUBSTRINGS):
+        return False
+    if lowered.startswith(("desktop-", "win-", "gpt-", "bot-")):
         return False
     return True
+
+
+def detect_office_user_name():
+    """读取本机 WPS / Microsoft Office 配置中的常用作者名（Windows 注册表）。"""
+    if os.name != "nt":
+        return None
+    try:
+        import winreg
+        reg_paths = (
+            (r"Software\Kingsoft\Office\6.0\common\UserInfo", "UserName"),
+            (r"Software\Microsoft\Office\Common\UserInfo", "UserName"),
+        )
+        for sub_key, val_name in reg_paths:
+            try:
+                with winreg.OpenKey(winreg.HKEY_CURRENT_USER, sub_key) as key:
+                    val, _ = winreg.QueryValueEx(key, val_name)
+                    if is_usable_author(val):
+                        return str(val).strip()
+            except OSError:
+                continue
+    except Exception:
+        return None
+    return None
 
 
 def detect_windows_display_name():
@@ -182,18 +228,23 @@ def detect_git_user_name():
 
 
 def resolve_author(explicit_author=None):
-    """按优先级动态确定修订与批注作者名：显式参数 > 环境变量 > Git用户名 > 系统显示名 > 兜底'修改提示'。"""
-    if explicit_author and str(explicit_author).strip():
+    """多途径动态解析修订与批注作者名（自动拦截AI/模型名），查不到时兜底'修改提示'。"""
+    if is_usable_author(explicit_author):
         return str(explicit_author).strip()
-    env_author = os.environ.get("CONTRACT_REVIEW_AUTHOR", "").strip()
-    if is_usable_author(env_author):
-        return env_author
-    git_name = detect_git_user_name()
-    if git_name:
-        return git_name
-    win_display = detect_windows_display_name()
-    if win_display:
-        return win_display
+    for env_key in ("CONTRACT_REVIEW_AUTHOR", "USER_FULLNAME", "GIT_AUTHOR_NAME", "GIT_COMMITTER_NAME"):
+        env_val = os.environ.get(env_key, "").strip()
+        if is_usable_author(env_val):
+            return env_val
+    for detector in (detect_office_user_name, detect_windows_display_name, detect_git_user_name):
+        name = detector()
+        if is_usable_author(name):
+            return name
+    try:
+        login_user = getpass.getuser()
+        if is_usable_author(login_user):
+            return login_user.strip()
+    except Exception:
+        pass
     return DEFAULT_FALLBACK_AUTHOR
 
 
