@@ -7,9 +7,11 @@ import ctypes
 import datetime
 import getpass
 import hashlib
+import io
 import itertools
 import json
 import os
+import posixpath
 import re
 import shutil
 import subprocess
@@ -39,7 +41,85 @@ def xpath_w(elem, expr):
         return elem.xpath(expr)
     return elem.xpath(expr, namespaces=NS_W)
 
-DEFAULT_FALLBACK_AUTHOR = "修改提示"
+
+def _build_sanitized_docx_bytes(source_path):
+    """剔除未在 [Content_Types].xml 声明的孤立包项（如 WPS 生成的 docProps/thumbnail.）并返回内存流。"""
+    with zipfile.ZipFile(str(source_path), "r") as zin:
+        names = set(zin.namelist())
+        if "[Content_Types].xml" not in names:
+            return None
+        ct_root = etree.fromstring(zin.read("[Content_Types].xml"))
+        default_exts = {
+            (e.get("Extension") or "").lower()
+            for e in ct_root.findall(f"{{{CONTENT_TYPE_NS}}}Default")
+        }
+        override_parts = {
+            ("/" + (e.get("PartName") or "").lstrip("/")).lower()
+            for e in ct_root.findall(f"{{{CONTENT_TYPE_NS}}}Override")
+        }
+        orphan_parts = set()
+        for name in names:
+            if name.endswith("/") or name == "[Content_Types].xml" or name.endswith(".rels"):
+                continue
+            partname = ("/" + name.lstrip("/")).lower()
+            if partname in override_parts:
+                continue
+            base = name.rsplit("/", 1)[-1]
+            ext = base.rsplit(".", 1)[-1].lower() if "." in base else ""
+            if ext and ext in default_exts:
+                continue
+            orphan_parts.add(name)
+        if not orphan_parts:
+            return None
+
+        orphan_lower = {p.lstrip("/").lower() for p in orphan_parts}
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zout:
+            for info in zin.infolist():
+                if info.filename in orphan_parts:
+                    continue
+                data = zin.read(info.filename)
+                if info.filename.endswith(".rels"):
+                    try:
+                        rels_dir = posixpath.dirname(posixpath.dirname(info.filename))
+                        rels_root = etree.fromstring(data)
+                        changed = False
+                        for rel in list(rels_root):
+                            if (rel.get("TargetMode") or "").lower() == "external":
+                                continue
+                            raw_target = rel.get("Target") or ""
+                            if raw_target.startswith("/"):
+                                resolved = raw_target.lstrip("/")
+                            else:
+                                resolved = posixpath.normpath(
+                                    posixpath.join(rels_dir, raw_target) if rels_dir else raw_target
+                                ).lstrip("/")
+                            if resolved.lower() in orphan_lower:
+                                rels_root.remove(rel)
+                                changed = True
+                        if changed:
+                            data = etree.tostring(rels_root, xml_declaration=True, encoding="UTF-8", standalone=True)
+                    except Exception:
+                        pass
+                zout.writestr(info, data)
+        buf.seek(0)
+        return buf
+
+
+def _open_docx(source_path):
+    """兼容打开 .docx：若遇到缺失 Content_Types 的孤立包项（如 WPS 缩略图），自动净化后再读取。"""
+    try:
+        return Document(str(source_path))
+    except KeyError as exc:
+        if "no content type for partname" not in str(exc):
+            raise
+        sanitized = _build_sanitized_docx_bytes(source_path)
+        if sanitized is None:
+            raise
+        return Document(sanitized)
+
+
+DEFAULT_FALLBACK_AUTHOR = "修改建议"
 GENERIC_AUTHOR_NAMES = {
     "antigravity",
     "administrator",
@@ -547,6 +627,11 @@ def analyze_numbering_and_references(node_entries):
     return numbering_issues, references, broken_refs
 
 
+REPEALED_LAW_PATTERN = re.compile(
+    r"《(?:中华人民共和国)?(?:合同法|担保法|物权法|婚姻法|继承法|侵权责任法|收养法|民法通则|民法总则)》"
+)
+
+
 def collect_node_rule_issues(node_id, text):
     issues = []
     if not text.strip():
@@ -624,6 +709,14 @@ def collect_node_rule_issues(node_id, text):
 
     for match in AI_PHRASE_PATTERN.finditer(text):
         issues.append({"node_id": node_id, "category": "非规范措辞", "original": match.group(0), "problem": "口语化或AI味措辞，建议改为规范合同表述"})
+
+    for match in REPEALED_LAW_PATTERN.finditer(text):
+        issues.append({
+            "node_id": node_id,
+            "category": "废止法条",
+            "original": match.group(0),
+            "problem": "该法律已随《民法典》施行而废止，请改引现行《民法典》或相关司法解释",
+        })
 
     for left, right in (("（", "）"), ("《", "》"), ("“", "”"), ("‘", "’")):
         if text.count(left) != text.count(right):
@@ -1339,12 +1432,18 @@ def append_comment_elements(comments_root, comment_records):
             t.set(XML_SPACE, "preserve")
 
 
-def merge_comments_xml(existing_data, comment_records):
-    if existing_data:
+def merge_comments_xml(existing_data, comment_records, remove_comment_ids=None, clear_existing=False):
+    if existing_data and not clear_existing:
         root = etree.fromstring(existing_data)
     else:
         root = etree.Element(qn("w:comments"), nsmap={"w": WORD_NS})
-    append_comment_elements(root, comment_records)
+    if remove_comment_ids and not clear_existing:
+        remove_set = {str(cid) for cid in remove_comment_ids}
+        for c_elem in list(root.xpath("./w:comment", namespaces=NS_W)):
+            if str(c_elem.get(qn("w:id"), "")) in remove_set:
+                root.remove(c_elem)
+    if comment_records:
+        append_comment_elements(root, comment_records)
     return etree.tostring(root, xml_declaration=True, encoding="UTF-8", standalone=True)
 
 
@@ -1375,26 +1474,33 @@ def ensure_comments_content_type(data):
     return etree.tostring(root, xml_declaration=True, encoding="UTF-8", standalone=True)
 
 
-def inject_comments_into_docx(docx_path, comment_records):
-    if not comment_records:
+def inject_comments_into_docx(docx_path, comment_records, remove_comment_ids=None, clear_existing=False):
+    if not comment_records and not remove_comment_ids and not clear_existing:
         return
     temp_path = f"{docx_path}.tmp"
     try:
         with zipfile.ZipFile(docx_path, "r") as src:
             entries = set(src.namelist())
             existing = src.read("word/comments.xml") if "word/comments.xml" in entries else None
-            merged = merge_comments_xml(existing, comment_records)
+            if not comment_records and existing is None:
+                return
+            merged = merge_comments_xml(
+                existing,
+                comment_records,
+                remove_comment_ids=remove_comment_ids,
+                clear_existing=clear_existing,
+            )
             with zipfile.ZipFile(temp_path, "w", zipfile.ZIP_DEFLATED) as dst:
                 for info in src.infolist():
                     data = src.read(info.filename)
-                    if info.filename == "word/_rels/document.xml.rels":
+                    if info.filename == "word/_rels/document.xml.rels" and comment_records:
                         data = ensure_comments_relationship(data)
-                    elif info.filename == "[Content_Types].xml":
+                    elif info.filename == "[Content_Types].xml" and comment_records:
                         data = ensure_comments_content_type(data)
                     elif info.filename == "word/comments.xml":
                         data = merged
                     dst.writestr(info, data)
-                if "word/comments.xml" not in entries:
+                if "word/comments.xml" not in entries and comment_records:
                     dst.writestr("word/comments.xml", merged)
         os.replace(temp_path, docx_path)
     finally:
@@ -1550,7 +1656,7 @@ def extract_command(args):
     if source_path.suffix.lower() != ".docx":
         raise RedlineError("input_failed", "仅支持 .docx 格式，请先将 .doc 或 PDF 转为 .docx 后再审查")
 
-    doc = Document(str(source_path))
+    doc = _open_docx(source_path)
     auto_num_styles = collect_auto_num_style_ids(doc)
     raw_nodes = iter_document_nodes(doc)
     node_entries = []
@@ -1658,7 +1764,7 @@ def apply_command(args):
     if output_path.suffix.lower() != ".docx":
         raise RedlineError("input_failed", "输出文件必须使用 .docx 后缀")
 
-    doc = Document(str(source_path))
+    doc = _open_docx(source_path)
     auto_num_styles = collect_auto_num_style_ids(doc)
     raw_nodes = iter_document_nodes(doc)
     node_map = {node_id: para for node_id, para, _ in raw_nodes}
@@ -1685,6 +1791,10 @@ def apply_command(args):
         raise RedlineError("input_failed", "plan.revisions 必须是数组")
 
     author = resolve_author(args.author or plan.get("author"))
+    write_mode = str(getattr(args, "write_mode", None) or plan.get("write_mode") or "revision_comment").strip()
+    if write_mode not in ("revision_comment", "revision_only", "comment_only"):
+        raise RedlineError("input_failed", f"不支持的 write_mode: {write_mode}")
+
     if not revisions:
         shutil.copy2(source_path, output_path)
         report_data = {
@@ -1693,26 +1803,66 @@ def apply_command(args):
             "outputPath": str(output_path),
             "sourceSha256": current_sha,
             "author": author,
+            "writeMode": write_mode,
             "acceptExisting": bool(args.accept_existing),
+            "clearedExistingComments": False,
+            "removedCommentIds": [],
+            "hasExistingMarkupMutation": False,
             "total": 0,
             "applied": 0,
+            "skipped": 0,
             "failed": 0,
             "appliedItems": [],
             "failedItems": [],
         }
         if args.report:
             write_json(args.report, report_data)
-        return {k: report_data[k] for k in ("status", "outputPath", "author", "total", "applied", "failed", "failedItems")}
+        return {
+            "status": report_data["status"],
+            "output": str(output_path),
+            "report": str(Path(args.report).resolve()) if args.report else "",
+            "author": author,
+            "writeMode": write_mode,
+            "total": 0,
+            "applied": 0,
+            "skipped": 0,
+            "failed": 0,
+            "failedItems": [],
+        }
 
     now = current_iso_time()
     id_counter = create_docx_id_counter(str(source_path))
     comment_records = []
+    removed_comment_ids = set()
+    cleared_existing_comments = False
+    has_existing_markup_mutation = False
+    skipped_count = 0
     applied_items = []
     failed_items = []
 
+    markup_ops = []
     inline_groups = {}
     delete_para_ops = []
     structural_ops = []
+
+    def format_comment_text(raw_comment):
+        return str(raw_comment or "").strip()
+
+    def build_comment_only_text(op_type, comment_text, new_text):
+        base = format_comment_text(comment_text)
+        nt = str(new_text or "").strip()
+        if op_type == "replace":
+            suggestion = f"建议修改为：“{nt}”" if nt else ""
+        elif op_type in ("insert_after", "insert_before"):
+            pos = "段后补充" if op_type == "insert_after" else "段前补充"
+            suggestion = f"建议{pos}：“{nt}”" if nt else ""
+        elif op_type in ("delete", "delete_paragraph"):
+            suggestion = "建议删除该内容。"
+        else:
+            suggestion = ""
+        if base and suggestion:
+            return base if nt and nt in base else f"{base}\n{suggestion}"
+        return base or suggestion
 
     for idx, rev in enumerate(revisions):
         if not isinstance(rev, dict):
@@ -1720,11 +1870,38 @@ def apply_command(args):
             continue
         op_type = str(rev.get("type") or "").strip()
         node_id = str(rev.get("node_id") or "").strip()
+        if op_type in ("delete_comment", "reject_revision", "accept_revision"):
+            if node_id.upper() == "ALL":
+                markup_ops.append((idx, {**rev, "node_id": "ALL"}))
+            elif node_id in node_map:
+                markup_ops.append((idx, rev))
+            else:
+                failed_items.append({"index": idx, "node_id": node_id, "reason": f"未找到段落节点: {node_id}"})
+            continue
         if op_type not in ("replace", "delete", "comment", "insert_after", "insert_before", "delete_paragraph"):
             failed_items.append({"index": idx, "node_id": node_id, "reason": f"不支持的修订类型: {op_type}"})
             continue
         if node_id not in node_map:
             failed_items.append({"index": idx, "node_id": node_id, "reason": f"未找到段落节点: {node_id}"})
+            continue
+        if write_mode == "revision_only" and op_type == "comment":
+            skipped_count += 1
+            continue
+        if write_mode == "comment_only" and op_type != "comment":
+            converted = dict(rev)
+            converted["type"] = "comment"
+            converted["comment"] = build_comment_only_text(
+                op_type,
+                rev.get("comment") or rev.get("reason") or "",
+                rev.get("new_text") or "",
+            )
+            converted["new_text"] = ""
+            # 段落级操作转仅批注时挂整段批注，避免锚点多处命中或与段内局部批注产生区间重叠
+            if op_type in ("insert_after", "insert_before", "delete_paragraph"):
+                converted["search_text"] = ""
+                converted.pop("start", None)
+                converted.pop("end", None)
+            inline_groups.setdefault(node_id, []).append((idx, converted))
             continue
         if op_type in ("replace", "delete", "comment"):
             inline_groups.setdefault(node_id, []).append((idx, rev))
@@ -1732,6 +1909,72 @@ def apply_command(args):
             delete_para_ops.append((idx, rev))
         else:
             structural_ops.append((idx, rev))
+
+    # 0. 先执行已有批注/修订操作（delete_comment / reject_revision / accept_revision）
+    for idx, rev in markup_ops:
+        op_type = rev["type"]
+        node_id = rev["node_id"]
+        target_elem = doc.element.body if node_id == "ALL" else node_map[node_id]._p
+        comment_text = format_comment_text(rev.get("comment") or rev.get("reason") or "")
+        if op_type == "delete_comment":
+            hit_cids = {
+                str(e.get(qn("w:id"), ""))
+                for e in xpath_w(target_elem, ".//w:commentRangeStart | .//w:commentRangeEnd | .//w:commentReference")
+                if e.get(qn("w:id"))
+            }
+            if node_id == "ALL":
+                cleared_existing_comments = True
+            if hit_cids:
+                strip_comments_in_element(doc.element.body, target_comment_ids=hit_cids)
+                removed_comment_ids.update(hit_cids)
+            applied_items.append({
+                "index": idx,
+                "review_id": rev.get("review_id") or "",
+                "type": op_type,
+                "node_id": node_id,
+                "clauseNo": "",
+                "original": "",
+                "new_text": "",
+                "comment": comment_text,
+                "rev_ids": [],
+                "comment_ids": [],
+                "removed_comment_ids": sorted(hit_cids),
+                "hasAutoNum": False,
+            })
+        else:
+            sim_mode = "reject" if op_type == "reject_revision" else "accept"
+            if node_id == "ALL":
+                hit_rids = {
+                    str(e.get(qn("w:id"), ""))
+                    for e in xpath_w(doc.element.body, ".//w:ins | .//w:del")
+                    if e.get(qn("w:id"))
+                }
+                if hit_rids:
+                    simulate_revisions_in_element(doc.element.body, mode=sim_mode, target_rev_ids=None)
+                    has_existing_markup_mutation = True
+            else:
+                hit_rids = {
+                    str(e.get(qn("w:id"), ""))
+                    for e in xpath_w(target_elem, ".//w:ins | .//w:del")
+                    if e.get(qn("w:id"))
+                }
+                if hit_rids:
+                    simulate_revisions_in_element(target_elem, mode=sim_mode, target_rev_ids=hit_rids)
+                    has_existing_markup_mutation = True
+            applied_items.append({
+                "index": idx,
+                "review_id": rev.get("review_id") or "",
+                "type": op_type,
+                "node_id": node_id,
+                "clauseNo": "",
+                "original": "",
+                "new_text": "",
+                "comment": comment_text,
+                "rev_ids": [],
+                "comment_ids": [],
+                "affected_rev_ids": sorted(hit_rids),
+                "hasAutoNum": False,
+            })
 
     # 冲突保护：同一段落不能同时delete_paragraph又做段内编辑
     delete_para_node_ids = {rev["node_id"] for _, rev in delete_para_ops}
@@ -1745,12 +1988,18 @@ def apply_command(args):
                     "reason": "该段落已安排delete_paragraph整段删除，不可同时执行段内编辑",
                 })
 
-    def format_comment_text(raw_comment):
-        return str(raw_comment or "").strip()
-
     # 1. 段内修改与批注
     for node_id, items in inline_groups.items():
         para = node_map[node_id]
+        if para._p.getparent() is None:
+            for idx, rev in items:
+                failed_items.append({
+                    "index": idx,
+                    "node_id": node_id,
+                    "type": rev["type"],
+                    "reason": "该段落已被本轮前置修订操作移除，无法继续编辑",
+                })
+            continue
         full_text = get_paragraph_accepted_text(para._p)
         meta = initial_meta_map[node_id]
         resolved_spans = []
@@ -1759,7 +2008,7 @@ def apply_command(args):
             op_type = rev["type"]
             search_text = str(rev.get("search_text") or "")
             new_text = str(rev.get("new_text") or "")
-            comment_text = format_comment_text(rev.get("comment") or rev.get("reason") or "")
+            comment_text = "" if write_mode == "revision_only" else format_comment_text(rev.get("comment") or rev.get("reason") or "")
             occurrence = rev.get("occurrence")
             start_arg = rev.get("start")
             end_arg = rev.get("end")
@@ -1872,6 +2121,14 @@ def apply_command(args):
     for idx, rev in delete_para_ops:
         node_id = rev["node_id"]
         para = node_map[node_id]
+        if para._p.getparent() is None:
+            failed_items.append({
+                "index": idx,
+                "node_id": node_id,
+                "type": "delete_paragraph",
+                "reason": "该段落已被本轮前置修订操作移除，无法执行整段删除",
+            })
+            continue
         meta = initial_meta_map[node_id]
         anchor_text = str(rev.get("search_text") or "")
         if anchor_text and anchor_text not in meta["text"]:
@@ -1883,7 +2140,7 @@ def apply_command(args):
                 "current_text": meta["text"],
             })
             continue
-        comment_text = format_comment_text(rev.get("comment") or rev.get("reason") or "")
+        comment_text = "" if write_mode == "revision_only" else format_comment_text(rev.get("comment") or rev.get("reason") or "")
         ok, err, r_ids, c_ids = apply_delete_paragraph(
             para._p, comment_text, author, comment_records, id_counter, now
         )
@@ -1916,7 +2173,7 @@ def apply_command(args):
         node_id = rev["node_id"]
         meta = initial_meta_map[node_id]
         new_text = str(rev.get("new_text") or "")
-        comment_text = format_comment_text(rev.get("comment") or rev.get("reason") or "")
+        comment_text = "" if write_mode == "revision_only" else format_comment_text(rev.get("comment") or rev.get("reason") or "")
         anchor_text = str(rev.get("search_text") or "")
         if not new_text.strip():
             failed_items.append({"index": idx, "node_id": node_id, "reason": f"{op_type}必须提供new_text"})
@@ -1976,7 +2233,12 @@ def apply_command(args):
     if applied_items:
         set_track_revisions_mode(doc, enabled=True)
     doc.save(str(output_path))
-    inject_comments_into_docx(str(output_path), comment_records)
+    inject_comments_into_docx(
+        str(output_path),
+        comment_records,
+        remove_comment_ids=removed_comment_ids,
+        clear_existing=cleared_existing_comments,
+    )
 
     applied_items.sort(key=lambda x: x["index"])
     report_data = {
@@ -1985,9 +2247,14 @@ def apply_command(args):
         "outputPath": str(output_path),
         "sourceSha256": current_sha,
         "author": author,
+        "writeMode": write_mode,
         "acceptExisting": bool(args.accept_existing),
+        "clearedExistingComments": cleared_existing_comments,
+        "removedCommentIds": sorted(removed_comment_ids),
+        "hasExistingMarkupMutation": has_existing_markup_mutation,
         "total": len(revisions),
         "applied": len(applied_items),
+        "skipped": skipped_count,
         "failed": len(failed_items),
         "appliedItems": applied_items,
         "failedItems": failed_items,
@@ -2000,8 +2267,10 @@ def apply_command(args):
         "output": str(output_path),
         "report": str(Path(args.report).resolve()) if args.report else "",
         "author": author,
+        "writeMode": write_mode,
         "total": report_data["total"],
         "applied": report_data["applied"],
+        "skipped": report_data["skipped"],
         "failed": report_data["failed"],
         "failedItems": failed_items,
     }
@@ -2018,12 +2287,15 @@ def verify_command(args):
     report = read_json(report_path)
     applied_items = report.get("appliedItems", [])
     accept_existing = bool(report.get("acceptExisting", False))
+    cleared_existing_comments = bool(report.get("clearedExistingComments", False))
+    removed_comment_ids = {str(cid) for cid in (report.get("removedCommentIds") or [])}
+    has_existing_markup_mutation = bool(report.get("hasExistingMarkupMutation", False))
 
     errors = []
     warnings = []
 
     # 1. 读取原件基线
-    src_doc = Document(str(source_path))
+    src_doc = _open_docx(source_path)
     src_nodes = [
         {"node_id": nid, "text": get_paragraph_accepted_text(p._p)}
         for nid, p, _ in iter_document_nodes(src_doc)
@@ -2085,11 +2357,11 @@ def verify_command(args):
     if auto_num_touched:
         warnings.append(f"涉及自动编号段落的增删({', '.join(sorted(set(auto_num_touched)))})，请在WPS/Word中目视核对自动编号顺延结果")
 
-    # 3. 模拟只拒绝本轮修订 + 移除本轮批注 -> 必须100%还原原件（未开启accept_existing且无同作者原地改旧w:ins时）
+    # 3. 模拟只拒绝本轮修订 + 移除本轮批注 -> 必须100%还原原件（未开启accept_existing且未主动改动既有修订时）
     has_same_author_inplace = any(item.get("mutatedSameAuthorIns") for item in applied_items)
     reject_restored = None
     if not accept_existing:
-        rej_doc = Document(str(revised_path))
+        rej_doc = _open_docx(revised_path)
         simulate_revisions_in_element(rej_doc.element.body, mode="reject", target_rev_ids=round_rev_ids)
         strip_comments_in_element(rej_doc.element.body, target_comment_ids=round_comment_ids)
         rej_nodes = [
@@ -2099,11 +2371,13 @@ def verify_command(args):
         rej_sha = calculate_doc_sha256(rej_nodes)
         reject_restored = (rej_sha == src_sha)
         if not reject_restored:
-            if has_same_author_inplace:
+            if has_existing_markup_mutation:
+                warnings.append("本轮已主动撤销或接受原件既有修订，拒绝本轮新增修订后正文与原件不同属预期行为")
+            elif has_same_author_inplace:
                 warnings.append("本轮存在同作者对上轮新增修订的原地续改，拒绝本轮ID不会回退上轮原地改写的文本（属多轮续改预期行为）")
             else:
                 errors.append("模拟拒绝本轮修订后无法100%还原原件正文或结构（存在误改或残留）")
-        missing_old_comments = src_comment_ids - set(c_defs.keys())
+        missing_old_comments = set() if cleared_existing_comments else (src_comment_ids - set(c_defs.keys()) - removed_comment_ids)
         if missing_old_comments:
             errors.append(f"原件既有批注丢失: {sorted(missing_old_comments)}")
 
@@ -2112,12 +2386,13 @@ def verify_command(args):
         for rev_elem in xpath_w(rej_doc.element.body, ".//w:ins | .//w:del"):
             a = rev_elem.get(qn("w:author"), "") or "未知作者"
             remaining_rev_summary[a] = remaining_rev_summary.get(a, 0) + 1
-        for old_author, old_cnt in src_rev_summary.items():
-            if remaining_rev_summary.get(old_author, 0) < old_cnt:
-                warnings.append(f"既有修订作者“{old_author}”的修订节点数由{old_cnt}变为{remaining_rev_summary.get(old_author, 0)}（若本轮续改其修订内容属正常现象）")
+        if not has_existing_markup_mutation:
+            for old_author, old_cnt in src_rev_summary.items():
+                if remaining_rev_summary.get(old_author, 0) < old_cnt:
+                    warnings.append(f"既有修订作者“{old_author}”的修订节点数由{old_cnt}变为{remaining_rev_summary.get(old_author, 0)}（若本轮续改其修订内容属正常现象）")
 
     # 4. 模拟只接受本轮修订 -> 检查最终文本、条款编号连续性与交叉引用
-    acc_doc = Document(str(revised_path))
+    acc_doc = _open_docx(revised_path)
     simulate_revisions_in_element(acc_doc.element.body, mode="accept", target_rev_ids=round_rev_ids)
     acc_nodes = []
     acc_text_lines = []
@@ -2192,6 +2467,11 @@ def build_parser():
     p_apply.add_argument("--output", help="可选：修订版 .docx 输出路径（默认同目录生成 原文件名（修订版）.docx）")
     p_apply.add_argument("--report", help="可选：输出内部逐项对账报告 JSON 路径（供 verify 复核）")
     p_apply.add_argument("--author", help="可选：显式指定修订与批注作者名")
+    p_apply.add_argument(
+        "--write-mode",
+        choices=["revision_comment", "revision_only", "comment_only"],
+        help="可选：写入模式（revision_comment=修订并批注，revision_only=仅修订不挂批注，comment_only=仅批注不动原文）",
+    )
     p_apply.add_argument("--accept-existing", action="store_true", help="写入前先接受原文档已有修订痕迹")
     p_apply.add_argument("--overwrite", action="store_true", help="允许覆盖已存在的输出文件（绝不覆盖源文件）")
     p_apply.set_defaults(handler=apply_command)
