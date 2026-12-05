@@ -1508,6 +1508,54 @@ def inject_comments_into_docx(docx_path, comment_records, remove_comment_ids=Non
             os.remove(temp_path)
 
 
+_PPR_BEFORE_WIDOW_CONTROL = {
+    qn("w:pStyle"), qn("w:keepNext"), qn("w:keepLines"),
+    qn("w:pageBreakBefore"), qn("w:framePr"),
+}
+_PPR_BEFORE_WORD_WRAP = _PPR_BEFORE_WIDOW_CONTROL | {
+    qn("w:widowControl"), qn("w:numPr"), qn("w:suppressLineNumbers"),
+    qn("w:pBdr"), qn("w:shd"), qn("w:tabs"),
+    qn("w:suppressAutoHyphens"), qn("w:kinsoku"),
+}
+
+
+def _set_ppr_flag_zero(ppr, tag, before_tags):
+    """按 OOXML w:pPr schema 顺序写入或更新开关属性为 0，避免追加到 rPr/sectPr 后方触发 Word 损坏提示。"""
+    elem = ppr.find(qn(tag))
+    if elem is None:
+        elem = etree.Element(qn(tag))
+        insert_idx = 0
+        for child in ppr:
+            if child.tag in before_tags:
+                insert_idx += 1
+            else:
+                break
+        ppr.insert(insert_idx, elem)
+    elem.set(qn("w:val"), "0")
+
+
+def apply_document_layout_options(doc):
+    """关闭孤行控制、开启允许西文在单词中间换行、开启为尾部空格添加下划线（保留原合同页边距）。"""
+    settings_elem = getattr(getattr(doc, "settings", None), "element", None)
+    if settings_elem is not None:
+        compat = settings_elem.find(qn("w:compat"))
+        if compat is None:
+            compat = etree.SubElement(settings_elem, qn("w:compat"))
+        if compat.find(qn("w:ulTrailSpace")) is None:
+            etree.SubElement(compat, qn("w:ulTrailSpace"))
+
+    body = getattr(getattr(doc, "element", None), "body", None)
+    if body is None:
+        return
+    for p_elem in xpath_w(body, ".//w:p"):
+        ppr = p_elem.find(qn("w:pPr"))
+        if ppr is None:
+            ppr = etree.Element(qn("w:pPr"))
+            p_elem.insert(0, ppr)
+        _set_ppr_flag_zero(ppr, "w:widowControl", _PPR_BEFORE_WIDOW_CONTROL)
+        _set_ppr_flag_zero(ppr, "w:wordWrap", _PPR_BEFORE_WORD_WRAP)
+
+
 def set_track_revisions_mode(doc, enabled=True):
     """在 word/settings.xml 中开启或关闭 Word/WPS 修订模式开关（w:trackRevisions）。"""
     settings_elem = getattr(getattr(doc, "settings", None), "element", None)
@@ -2231,7 +2279,8 @@ def apply_command(args):
         })
 
     if applied_items:
-        set_track_revisions_mode(doc, enabled=True)
+        apply_document_layout_options(doc)
+    set_track_revisions_mode(doc, enabled=True)
     doc.save(str(output_path))
     inject_comments_into_docx(
         str(output_path),
