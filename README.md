@@ -87,3 +87,9 @@ python contract_redline.py verify \
 # 4. 查看当前自动解析到的默认修订作者名
 python contract_redline.py whoami
 ```
+
+---
+
+## 开发与同步说明
+
+本仓库为该Skill的唯一开发维护源。凡需修改脚本、规则或文档，应先在开发目录完成编辑与检查，再覆盖同步至对应Agent技能安装目录；不要直接只改安装目录，避免版本漂移。本机具体路径与同步命令见`AGENTS.md`。
